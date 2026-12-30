@@ -110,11 +110,10 @@ export function App() {
     source.onopen = () => setConnection('live');
     source.addEventListener('ready', () => setConnection('live'));
     source.addEventListener('refresh', scheduleRefresh);
-    source.onerror = () => setConnection('polling');
-
-    const fallbackTimer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void refreshState(true);
-    }, 10_000);
+    source.onerror = () => {
+      if (source.readyState === EventSource.CLOSED) source.close();
+      setConnection('polling');
+    };
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') void refreshState(true);
@@ -124,10 +123,18 @@ export function App() {
     return () => {
       source.close();
       if (debounceTimer !== undefined) window.clearTimeout(debounceTimer);
-      window.clearInterval(fallbackTimer);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [user, refreshState]);
+
+  useEffect(() => {
+    if (!user) return;
+    const intervalMs = connection === 'live' ? 10_000 : 3_000;
+    const fallbackTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void refreshState(true);
+    }, intervalMs);
+    return () => window.clearInterval(fallbackTimer);
+  }, [user, connection, refreshState]);
 
   function enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
     const result = writeQueueRef.current.then(task, task);

@@ -11,6 +11,8 @@ interface LoginPageProps {
 
 const EMPLOYEE_USERNAMES = Array.from({ length: 12 }, (_, index) => `employee${String(index + 1).padStart(2, '0')}`);
 
+const SHOW_DEMO_ACCOUNTS = import.meta.env.VITE_SHOW_DEMO_ACCOUNTS !== 'false';
+
 export function LoginPage({ onLoggedIn }: LoginPageProps) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -135,6 +137,7 @@ export function LoginPage({ onLoggedIn }: LoginPageProps) {
           </button>
         </form>
 
+        {SHOW_DEMO_ACCOUNTS && (
         <div className="demo-accounts">
           <div className="demo-accounts__title">
             <strong>快速填入演示账号</strong>
@@ -165,6 +168,7 @@ export function LoginPage({ onLoggedIn }: LoginPageProps) {
           </div>
           <p className="demo-password-note">所有演示员工初始密码均为 <code>Vote@2026</code>，登录后可在右上角修改。</p>
         </div>
+        )}
       </section>
     </main>
   );
