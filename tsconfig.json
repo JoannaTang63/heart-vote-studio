@@ -22,6 +22,8 @@
     "shared/**/*.ts",
     "tests/**/*.ts",
     "e2e/**/*.ts",
+    "api/**/*.ts",
+    "api-src/**/*.ts",
     "vite.config.ts",
     "playwright.config.ts"
   ]

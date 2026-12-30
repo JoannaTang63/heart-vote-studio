@@ -5,8 +5,11 @@ data/
 *.db-shm
 *.db-wal
 .env
+.env.local
 playwright-report/
 test-results/
 test-results.json
 .screenshots/
 .DS_Store
+.vercel
+api/index.mjs
