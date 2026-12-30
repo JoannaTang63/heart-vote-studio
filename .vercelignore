@@ -1,0 +1,9 @@
+node_modules
+tests
+e2e
+data
+*.db
+.env*
+.vercel
+playwright-report
+test-results
