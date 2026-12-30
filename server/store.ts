@@ -220,7 +220,7 @@ export class PgStore implements VoteStore {
 
   private async runInit(): Promise<void> {
     await this.withTransaction(async (client) => {
-      // 跨 Serverless 冷启动实例串行化初始化，避侔并发 CREATE TABLE 竞争 pg_type 唯一索引。
+      // 跨 Serverless 冷启动实例串行化初始化，避免并发 CREATE TABLE 竞争 pg_type 唯一索引。
       await client.query('SELECT pg_advisory_xact_lock(918273)');
       for (const statement of PG_SCHEMA_STATEMENTS) {
         await client.query(statement);
