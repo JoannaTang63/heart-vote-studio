@@ -1,8 +1,8 @@
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import type { PublicUser, Role } from '../shared/types';
-import type { Db } from './db/database';
 import { AppError } from './errors';
 import { hashToken } from './security/passwords';
+import type { VoteStore } from './store';
 
 export const SESSION_COOKIE = 'vote_session';
 export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -65,29 +65,19 @@ export function clearSessionCookie(res: Response, secure: boolean): void {
   });
 }
 
-export function findUserBySessionToken(db: Db, token: string): PublicUser | undefined {
-  const now = Date.now();
-  const tokenHash = hashToken(token);
-  const row = db.prepare(`
-    SELECT u.id, u.username, u.name, u.department, u.role, s.expires_at
-    FROM sessions s
-    JOIN users u ON u.id = s.user_id
-    WHERE s.token_hash = ? AND u.active = 1
-  `).get(tokenHash) as (SessionUserRow & { expires_at: number }) | undefined;
-
-  if (!row) return undefined;
-  if (row.expires_at <= now) {
-    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
-    return undefined;
-  }
-  return toPublicUser(row);
-}
-
-export function createAttachUser(db: Db): RequestHandler {
+export function createAttachUser(store: VoteStore): RequestHandler {
   return (req, _res, next) => {
     const token = getSessionToken(req);
-    if (token) req.authUser = findUserBySessionToken(db, token);
-    next();
+    if (!token) {
+      next();
+      return;
+    }
+    store.findSessionUser(hashToken(token), Date.now())
+      .then((user) => {
+        if (user) req.authUser = user;
+        next();
+      })
+      .catch(next);
   };
 }
 

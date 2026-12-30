@@ -14,16 +14,18 @@ import {
   setSessionCookie,
   toPublicUser,
 } from './auth';
-import { type Db, openDatabase } from './db/database';
-import { seedDatabase } from './db/seed';
 import { AppError } from './errors';
 import { hashPassword, hashToken, verifyDummyPassword, verifyPassword } from './security/passwords';
-import { getAppState } from './state';
-import { clearMyVotes, setApproval, setElectionStatus, setNegative } from './services/voting';
+import { createVoteStore, type PgPoolLike, type VoteStore } from './store';
 import { SseHub } from './realtime/sseHub';
 
 export interface AppOptions {
   databasePath?: string;
+  postgresUrl?: string;
+  pgPool?: PgPoolLike;
+  store?: VoteStore;
+  initStore?: boolean;
+  pollingOnly?: boolean;
   allowedOrigins?: string[];
   loginRateLimitMax?: number;
   loginRateLimitWindowMs?: number;
@@ -33,7 +35,7 @@ export interface AppOptions {
 
 export interface AppHandle {
   app: Express;
-  db: Db;
+  store: VoteStore;
   closeEvents: () => void;
   close: () => Promise<void>;
 }
@@ -82,12 +84,18 @@ function parseCookiesTokenHash(req: Request): string | undefined {
 }
 
 export async function createApp(options: AppOptions = {}): Promise<AppHandle> {
-  const db = openDatabase(options.databasePath ?? process.env.DATABASE_PATH ?? './data/votes.db');
-  await seedDatabase(db);
+  const store = options.store ?? await createVoteStore({
+    databasePath: options.databasePath,
+    postgresUrl: options.postgresUrl,
+    pgPool: options.pgPool,
+    initStore: options.initStore,
+  });
+  if (options.store && options.initStore !== false) await store.init();
 
   const app = express();
   const hub = new SseHub();
   let closed = false;
+  const pollingOnly = options.pollingOnly ?? process.env.VERCEL === '1';
 
   const cookieSecure = options.cookieSecure ?? process.env.COOKIE_SECURE === 'true';
   const allowedOrigins = new Set(
@@ -151,6 +159,7 @@ export async function createApp(options: AppOptions = {}): Promise<AppHandle> {
   }
 
   app.disable('x-powered-by');
+  app.set('trust proxy', true);
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
@@ -158,7 +167,7 @@ export async function createApp(options: AppOptions = {}): Promise<AppHandle> {
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     next();
   });
-  app.use('/api', csrfGuard, express.json({ limit: '32kb' }), createAttachUser(db));
+  app.use('/api', csrfGuard, express.json({ limit: '32kb' }), createAttachUser(store));
 
   app.get('/api/health', (_req, res) => {
     res.set('Cache-Control', 'no-store').json({ ok: true });
@@ -177,21 +186,9 @@ export async function createApp(options: AppOptions = {}): Promise<AppHandle> {
       throw new AppError(429, 'LOGIN_RATE_LIMITED', '尝试次数有点多啦，请几分钟后再试');
     }
 
-    const userRow = db.prepare(`
-      SELECT id, username, password_hash, name, department, role
-      FROM users
-      WHERE username = ? AND active = 1
-    `).get(input.username) as {
-      id: number;
-      username: string;
-      password_hash: string;
-      name: string;
-      department: string;
-      role: 'BOSS' | 'EMPLOYEE';
-    } | undefined;
-
+    const userRow = await store.findLoginUser(input.username);
     const passwordOk = userRow
-      ? await verifyPassword(input.password, userRow.password_hash)
+      ? await verifyPassword(input.password, userRow.passwordHash)
       : await verifyDummyPassword(input.password);
 
     if (!userRow || !passwordOk) {
@@ -203,105 +200,108 @@ export async function createApp(options: AppOptions = {}): Promise<AppHandle> {
     }
 
     failuresByUser.delete(userKey);
-    db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now);
+    await store.cleanupExpiredSessions(now);
     const previousTokenHash = parseCookiesTokenHash(req);
     if (previousTokenHash) {
-      db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(previousTokenHash);
+      await store.deleteSessionByTokenHash(previousTokenHash);
     }
 
     const token = randomBytes(32).toString('base64url');
     const tokenHash = hashToken(token);
-    db.prepare(`
-      INSERT INTO sessions (id, token_hash, user_id, expires_at, created_at)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(randomUUID(), tokenHash, userRow.id, now + SESSION_TTL_MS, now);
+    await store.createSession({
+      id: randomUUID(),
+      tokenHash,
+      userId: userRow.id,
+      expiresAt: now + SESSION_TTL_MS,
+      createdAt: now,
+    });
 
     setSessionCookie(res, token, cookieSecure);
     res.json({ user: toPublicUser(userRow) });
   }));
 
-  app.post('/api/auth/logout', route((req, res) => {
+  app.post('/api/auth/logout', route(async (req, res) => {
     const tokenHash = parseCookiesTokenHash(req);
-    if (tokenHash) db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+    if (tokenHash) await store.deleteSessionByTokenHash(tokenHash);
     clearSessionCookie(res, cookieSecure);
     res.json({ ok: true });
   }));
 
-  app.get('/api/auth/me', requireAuth, route((req, res) => {
+  app.get('/api/auth/me', requireAuth, route(async (req, res) => {
     res.set('Cache-Control', 'no-store').json({ user: req.authUser });
   }));
 
   app.post('/api/auth/password', requireAuth, route(async (req, res) => {
     const input = passwordSchema.parse(req.body ?? {});
     const user = req.authUser!;
-    const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(user.id) as { password_hash: string } | undefined;
-    if (!row || !(await verifyPassword(input.currentPassword, row.password_hash))) {
+    const storedHash = await store.getPasswordHash(user.id);
+    if (!storedHash || !(await verifyPassword(input.currentPassword, storedHash))) {
       throw new AppError(400, 'PASSWORD_MISMATCH', '当前密码不正确');
     }
 
     const newHash = await hashPassword(input.newPassword);
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(newHash, user.id);
-    const currentTokenHash = parseCookiesTokenHash(req);
-    if (currentTokenHash) {
-      db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?').run(user.id, currentTokenHash);
-    }
+    await store.updatePassword(user.id, newHash, parseCookiesTokenHash(req));
     res.status(204).end();
   }));
 
-  app.get('/api/state', requireAuth, route((req, res) => {
-    res.set('Cache-Control', 'no-store').json(getAppState(db, req.authUser!));
+  app.get('/api/state', requireAuth, route(async (req, res) => {
+    res.set('Cache-Control', 'no-store').json(await store.getState(req.authUser!));
   }));
 
-  app.put('/api/projects/:id/approval', requireAuth, route((req, res) => {
+  app.put('/api/projects/:id/approval', requireAuth, route(async (req, res) => {
     const projectId = parseProjectId(String(req.params.id));
     const input = approvalSchema.parse(req.body ?? {});
-    setApproval(db, req.authUser!.id, projectId, input.approved);
-    hub.broadcast();
-    res.set('Cache-Control', 'no-store').json(getAppState(db, req.authUser!));
+    await store.setApproval(req.authUser!.id, projectId, input.approved);
+    if (!pollingOnly) hub.broadcast();
+    res.set('Cache-Control', 'no-store').json(await store.getState(req.authUser!));
   }));
 
-  app.put('/api/projects/:id/negative', requireAuth, route((req, res) => {
+  app.put('/api/projects/:id/negative', requireAuth, route(async (req, res) => {
     const projectId = parseProjectId(String(req.params.id));
     const input = negativeSchema.parse(req.body ?? {});
-    setNegative(db, req.authUser!.id, projectId, input.quantity);
-    hub.broadcast();
-    res.set('Cache-Control', 'no-store').json(getAppState(db, req.authUser!));
+    await store.setNegative(req.authUser!.id, projectId, input.quantity);
+    if (!pollingOnly) hub.broadcast();
+    res.set('Cache-Control', 'no-store').json(await store.getState(req.authUser!));
   }));
 
-  app.delete('/api/votes/me', requireAuth, route((req, res) => {
-    clearMyVotes(db, req.authUser!.id);
-    hub.broadcast();
-    res.set('Cache-Control', 'no-store').json(getAppState(db, req.authUser!));
+  app.delete('/api/votes/me', requireAuth, route(async (req, res) => {
+    await store.clearMyVotes(req.authUser!.id);
+    if (!pollingOnly) hub.broadcast();
+    res.set('Cache-Control', 'no-store').json(await store.getState(req.authUser!));
   }));
 
-  app.patch('/api/admin/election', requireAuth, requireBoss, route((req, res) => {
+  app.patch('/api/admin/election', requireAuth, requireBoss, route(async (req, res) => {
     const input = electionSchema.parse(req.body ?? {});
-    setElectionStatus(db, input.status);
-    hub.broadcast();
-    res.set('Cache-Control', 'no-store').json(getAppState(db, req.authUser!));
+    await store.setElectionStatus(input.status);
+    if (!pollingOnly) hub.broadcast();
+    res.set('Cache-Control', 'no-store').json(await store.getState(req.authUser!));
   }));
 
-  app.get('/api/events', requireAuth, (req, res) => {
-    hub.add(res);
-    const cleanup = () => hub.remove(res);
-    req.on('close', cleanup);
-    res.on('close', cleanup);
-  });
+  if (!pollingOnly) {
+    app.get('/api/events', requireAuth, (req, res) => {
+      hub.add(res);
+      const cleanup = () => hub.remove(res);
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+    });
+  }
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: { code: 'NOT_FOUND', message: '接口不存在' } });
   });
 
-  const clientDist = path.resolve(options.clientDistPath ?? path.join(process.cwd(), 'dist'));
-  const indexFile = path.join(clientDist, 'index.html');
-  app.use(express.static(clientDist, { index: false }));
-  app.use((req, res, next) => {
-    if (req.method === 'GET' && !req.path.startsWith('/api') && existsSync(indexFile)) {
-      res.sendFile(indexFile);
-      return;
-    }
-    next();
-  });
+  if (!pollingOnly) {
+    const clientDist = path.resolve(options.clientDistPath ?? path.join(process.cwd(), 'dist'));
+    const indexFile = path.join(clientDist, 'index.html');
+    app.use(express.static(clientDist, { index: false }));
+    app.use((req, res, next) => {
+      if (req.method === 'GET' && !req.path.startsWith('/api') && existsSync(indexFile)) {
+        res.sendFile(indexFile);
+        return;
+      }
+      next();
+    });
+  }
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     void _next;
@@ -334,13 +334,13 @@ export async function createApp(options: AppOptions = {}): Promise<AppHandle> {
 
   return {
     app,
-    db,
+    store,
     closeEvents,
     async close() {
       if (closed) return;
       closed = true;
       closeEvents();
-      if (db.open) db.close();
+      await store.close();
     },
   };
 }

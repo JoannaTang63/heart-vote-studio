@@ -1,8 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
-import Database from 'better-sqlite3';
 
-export type Db = Database.Database;
+export type Db = import('better-sqlite3').Database;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -65,10 +64,11 @@ CREATE TABLE IF NOT EXISTS election (
 );
 `;
 
-export function openDatabase(databasePath: string): Db {
+export async function openDatabase(databasePath: string): Promise<Db> {
   if (databasePath !== ':memory:') {
     mkdirSync(path.dirname(path.resolve(databasePath)), { recursive: true });
   }
+  const { default: Database } = await import('better-sqlite3');
   const db = new Database(databasePath, { timeout: 5000 });
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');

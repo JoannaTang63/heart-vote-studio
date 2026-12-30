@@ -1,5 +1,11 @@
 import { createApp } from './app';
 
+try {
+  process.loadEnvFile('.env');
+} catch {
+  // .env 不存在时忽略，直接使用进程环境变量。
+}
+
 const port = Number(process.env.PORT ?? 3000);
 const handle = await createApp();
 
